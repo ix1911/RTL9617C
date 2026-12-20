@@ -994,6 +994,8 @@ jobs:
           if not sub_urls:
               sub_urls = [
                   "https://github.com/crysister/luci-app-rtl9617c-fttr.git",
+                  "https://github.com/crysister/luci-app-rtl9617c-iptv-v2.git",
+                  "https://github.com/crysister/luci-app-rtl9617c-multiwan.git",
                   "https://github.com/crysister/luci-app-rtl9617c-pe.git",
                   "https://github.com/crysister/luci-app-rtl9617c-pon.git",
                   "https://github.com/crysister/luci-app-rtl9617c-qos.git",
@@ -3630,6 +3632,8 @@ jobs:
 
             cp -f .config "/tmp/build_logs/config-${OS_ID}-${EDITION}.config" 2>/dev/null || true
             mkdir -p /tmp/build_logs/failed_pkgs
+            # 每轮 EDITION（Std -> Pro）开始前清空 OpenWrt logs/，彻底杜绝跨版本残留日志污染
+            rm -rf logs
             WORLD_BUILD_LOG="/tmp/build_logs/build-${OS_ID}-${EDITION}.log"
             AUTO_HEAL_LOG="/tmp/build_logs/auto_heal-${OS_ID}-${EDITION}.log"
             : > "$WORLD_BUILD_LOG"
@@ -3637,9 +3641,9 @@ jobs:
 
             # 大厂级 OpenWrt CI 精准靶向诊断 + 4 级自愈函数（避免全量 make -j1 V=s 耗时刷屏截断）
             #   Tier 0: 单包 -j1 V=sc 复测（识别多线程竞态）
-            #   Tier 1: CCACHE_DISABLE=1 单包 clean + 重编（排除 ccache/build_dir 缓存污染）
-            #   Tier 2: Rust 包自动切换 RUST_FALLBACK_VER 经典工具链重编（规避 Rust stable 新版破坏性变更）
-            #   Tier 3: rtl9617c 子模块外科手术级单模块回退 pinned 提交重编（保留其余 9 个子模块为最新 remote）
+            #   Tier 1: CCACHE_DISABLE=1 + CARGO_INCREMENTAL=0 单包 clean + 重编（排除 ccache/incremental/build_dir 污染）
+            #   Tier 2: Rust 包自动切换 RUST_FALLBACK_VER 经典工具链重编（校验版本生效并显式透传至 make）
+            #   Tier 3: rtl9617c 子模块外科手术级单模块回退 pinned 提交重编（兼容 --depth 1 浅克隆直拉 pinned SHA）
             #   Tier 3+2: 若为 rtl9617c 内的 Rust 子模块且单独回退仍失败，组合 pinned + 经典 Rust 再试一次
             record_auto_heal() {
               local msg="$1"
@@ -3661,6 +3665,18 @@ jobs:
               fi
             }
 
+            harvest_failed_logs() {
+              [ -d logs ] || return 0
+              local lf safe_rel
+              while IFS= read -r lf; do
+                [ -s "$lf" ] || continue
+                if grep -qiE '(^error(\[E[0-9]+\])?:|ERROR:|fatal error:|\*\*\* \[)' "$lf" 2>/dev/null; then
+                  safe_rel=$(printf '%s' "${lf#logs/}" | tr '/' '_')
+                  cp -f "$lf" "/tmp/build_logs/failed_pkgs/${OS_ID}-${EDITION}-harvest-${safe_rel}" 2>/dev/null || true
+                fi
+              done < <(find logs -type f -name '*.txt' 2>/dev/null | head -n 40)
+            }
+
             is_rust_package() {
               local pkg_target="$1" diag_log="$2" real_dir=""
               [ -e "$pkg_target" ] && real_dir=$(readlink -f "$pkg_target" 2>/dev/null || true)
@@ -3677,7 +3693,7 @@ jobs:
 
             switch_rust_fallback() {
               local fb_ver="${RUST_FB_VER_VAL:-1.88.0}"
-              local cur_ver
+              local cur_ver new_ver
               cur_ver=$(rustc --version 2>/dev/null | awk '{print $2}' || true)
               if [ "$cur_ver" = "$fb_ver" ]; then
                 echo "[INFO] 当前已处于经典 Rust 版本 (${fb_ver})，跳过重复切换"
@@ -3686,11 +3702,16 @@ jobs:
               echo "::warning::[Tier 2] 检测到 Rust 套件编译失败 (当前 rustc ${cur_ver:-unknown})，尝试切换至经典稳定版 Rust ${fb_ver}..."
               local rtry
               for rtry in 1 2 3; do
-                if timeout 240 rustup toolchain install "$fb_ver" --profile minimal </dev/null &&                    timeout 180 rustup target add --toolchain "$fb_ver" aarch64-unknown-linux-musl </dev/null; then
+                if timeout 240 rustup toolchain install "$fb_ver" --profile minimal </dev/null && \
+                   timeout 180 rustup target add --toolchain "$fb_ver" aarch64-unknown-linux-musl </dev/null; then
                   export RUSTUP_TOOLCHAIN="$fb_ver"
                   rustup default "$fb_ver" >/dev/null 2>&1 || true
-                  echo "[OK][Tier 2] 已激活经典 Rust 工具链: $(rustc --version)"
-                  return 0
+                  new_ver=$(RUSTUP_TOOLCHAIN="$fb_ver" rustc --version 2>/dev/null | awk '{print $2}' || true)
+                  if [ "$new_ver" = "$fb_ver" ]; then
+                    echo "[OK][Tier 2] 已激活并校验经典 Rust 工具链: $(RUSTUP_TOOLCHAIN="$fb_ver" rustc --version)"
+                    return 0
+                  fi
+                  echo "::warning::[Tier 2] 工具链切换校验未匹配（期望 ${fb_ver}，实际 ${new_ver:-unknown}），重试..."
                 fi
                 sleep $((rtry * 5))
               done
@@ -3707,7 +3728,7 @@ jobs:
               local pkg_target="$1"
               [ "${RTL9617C_SUBMODULE_MODE:-remote}" = "remote" ] || return 1
               [ -d "feeds/rtl9617c/.git" ] || [ -f "feeds/rtl9617c/.git" ] || return 1
-              local real_dir feed_root rel_path submod_name pinned_sha cur_sha
+              local real_dir feed_root rel_path submod_name submod_dir pinned_sha cur_sha new_sha
               real_dir=$(readlink -f "$pkg_target" 2>/dev/null || true)
               feed_root=$(readlink -f "feeds/rtl9617c" 2>/dev/null || true)
               [ -n "$real_dir" ] && [ -n "$feed_root" ] || return 1
@@ -3717,20 +3738,33 @@ jobs:
               esac
               submod_name="${rel_path%%/*}"
               [ -n "$submod_name" ] || return 1
+              submod_dir="feeds/rtl9617c/${submod_name}"
+              [ -d "$submod_dir" ] || return 1
               pinned_sha=$(git -C feeds/rtl9617c ls-tree HEAD "$submod_name" 2>/dev/null | awk '$2=="commit"{print $3}')
-              cur_sha=$(git -C "feeds/rtl9617c/${submod_name}" rev-parse HEAD 2>/dev/null || true)
+              cur_sha=$(git -C "$submod_dir" rev-parse HEAD 2>/dev/null || true)
               if [ -z "$pinned_sha" ] || [ "$pinned_sha" = "$cur_sha" ]; then
                 echo "[INFO][Tier 3] 子模块 ${submod_name} 当前已与 rtl9617c-packages 锁定提交 (${pinned_sha:-none}) 一致，无需回退"
                 return 1
               fi
               echo "::warning::[Tier 3] 检测到子模块 ${submod_name} (--remote ${cur_sha:0:8}) 领先于 rtl9617c-packages 锁定提交 (${pinned_sha:0:8})，仅将该单模块回退至 pinned..."
-              if timeout 180 git -C feeds/rtl9617c submodule update --init --force --depth 1 -- "$submod_name" </dev/null ||                  timeout 240 git -C feeds/rtl9617c submodule update --init --force -- "$submod_name" </dev/null; then
-                local new_sha
-                new_sha=$(git -C "feeds/rtl9617c/${submod_name}" rev-parse HEAD 2>/dev/null || true)
-                SUBMOD_ROLLBACK_INFO="${submod_name}|${cur_sha:0:8}->${new_sha:0:8}"
-                echo "[OK][Tier 3] 子模块 ${submod_name} 已精准回退至 ${new_sha:0:8}（其余子模块仍保持最新 remote）"
-                return 0
+              # 兼容 --depth 1 浅克隆场景：先定向拉取精确 pinned_sha，若远端拒绝再按需解除浅克隆后检出
+              if ! git -C "$submod_dir" cat-file -e "${pinned_sha}^{commit}" 2>/dev/null; then
+                timeout 180 git -C "$submod_dir" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+                  fetch --depth 1 origin "$pinned_sha" </dev/null 2>/dev/null || \
+                timeout 240 git -C "$submod_dir" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+                  fetch --unshallow origin </dev/null 2>/dev/null || \
+                timeout 240 git -C "$submod_dir" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+                  fetch origin </dev/null 2>/dev/null || true
               fi
+              if git -C "$submod_dir" checkout --force --detach "$pinned_sha" </dev/null 2>/dev/null; then
+                new_sha=$(git -C "$submod_dir" rev-parse HEAD 2>/dev/null || true)
+                if [ "$new_sha" = "$pinned_sha" ]; then
+                  SUBMOD_ROLLBACK_INFO="${submod_name}|${cur_sha:0:8}->${new_sha:0:8}"
+                  echo "[OK][Tier 3] 子模块 ${submod_name} 已精准回退并校验至 ${new_sha:0:8}（其余子模块仍保持最新 remote）"
+                  return 0
+                fi
+              fi
+              echo "::warning::[Tier 3] 子模块 ${submod_name} 回退至 ${pinned_sha:0:8} 未成功，保持当前状态"
               return 1
             }
 
@@ -3752,22 +3786,24 @@ jobs:
               fi
               [ "$CANCELLED" -eq 1 ] && exit 130
 
-              # Tier 1: 禁用 ccache 清理单包后重编（排除 ccache 或残损 build_dir 污染）
-              echo "::warning::[Tier 1] 对 ${pkg_target} 执行无缓存干净重编 (CCACHE_DISABLE=1 clean + compile)..."
-              if CCACHE_DISABLE=1 make "${pkg_target}/clean" >/dev/null 2>&1 &&                  CCACHE_DISABLE=1 run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
-                record_auto_heal "套件 \`${pkg_target}\` 经禁用 ccache 干净重编通过（已自动排除缓存/残档污染）"
+              # Tier 1: 禁用 ccache 与 Cargo 增量缓存，清理单包后重编（排除缓存/残损 build_dir 污染）
+              echo "::warning::[Tier 1] 对 ${pkg_target} 执行无缓存干净重编 (CCACHE_DISABLE=1 CARGO_INCREMENTAL=0 clean + compile)..."
+              if CCACHE_DISABLE=1 CARGO_INCREMENTAL=0 make "${pkg_target}/clean" >/dev/null 2>&1 && \
+                 CCACHE_DISABLE=1 CARGO_INCREMENTAL=0 run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
+                record_auto_heal "套件 \`${pkg_target}\` 经禁用 ccache/增量缓存干净重编通过（已自动排除缓存/残档污染）"
                 return 0
               fi
               [ "$CANCELLED" -eq 1 ] && exit 130
 
-              # Tier 2: 若为 Rust 套件，自动切换至经典稳定版 Rust (RUST_FALLBACK_VER) 清理重编
+              # Tier 2: 若为 Rust 套件，自动切换至经典稳定版 Rust (RUST_FALLBACK_VER) 并显式透传给 make 重编
               local is_rust=0
               if is_rust_package "$pkg_target" "$diag_log"; then
                 is_rust=1
                 if switch_rust_fallback; then
                   local fb_ver="${RUST_FB_VER_VAL:-1.88.0}"
                   echo "::warning::[Tier 2] 使用经典 Rust ${fb_ver} 重新编译 ${pkg_target}..."
-                  if make "${pkg_target}/clean" >/dev/null 2>&1 &&                      run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
+                  if CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" make "${pkg_target}/clean" >/dev/null 2>&1 && \
+                     CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
                     record_auto_heal "Rust 套件 \`${pkg_target}\` 在最新 stable 下编译失败，已自动回退经典工具链 \`Rust ${fb_ver}\` 并编译通过"
                     return 0
                   fi
@@ -3781,7 +3817,8 @@ jobs:
               if rollback_rtl_submodule_pinned "$pkg_target"; then
                 submod_info="$SUBMOD_ROLLBACK_INFO"
                 echo "::warning::[Tier 3] 使用 rtl9617c-packages 锁定提交重新编译 ${pkg_target}..."
-                if make "${pkg_target}/clean" >/dev/null 2>&1 &&                    run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
+                if CARGO_INCREMENTAL=0 make "${pkg_target}/clean" >/dev/null 2>&1 && \
+                   CARGO_INCREMENTAL=0 run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
                   record_auto_heal "子模块 \`${pkg_target}\` (--remote 最新提交) 编译失败，已单模块外科手术回退至 \`rtl9617c-packages\` 验证提交 (\`${submod_info}\`) 并通过，其余子模块仍保持最新"
                   return 0
                 fi
@@ -3791,7 +3828,8 @@ jobs:
                 if [ "$is_rust" -eq 1 ] && switch_rust_fallback; then
                   local fb_ver="${RUST_FB_VER_VAL:-1.88.0}"
                   echo "::warning::[Tier 3+2] 组合回退：pinned 提交 + 经典 Rust ${fb_ver} 重新编译 ${pkg_target}..."
-                  if make "${pkg_target}/clean" >/dev/null 2>&1 &&                      run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
+                  if CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" make "${pkg_target}/clean" >/dev/null 2>&1 && \
+                     CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
                     record_auto_heal "Rust 子模块 \`${pkg_target}\` 经组合回退（单模块 pinned \`${submod_info}\` + \`Rust ${fb_ver}\`）编译通过"
                     return 0
                   fi
@@ -3806,7 +3844,7 @@ jobs:
               {
                 echo "### ❌ 编译失败精准诊断 (\`${OS_NAME}·${EDITION}\`)"
                 echo "- **失败套件**: \`${pkg_target}\`"
-                echo "- **已尝试自愈**: Tier 0 (单包 \`-j1 V=sc\`) → Tier 1 (无 ccache 干净重编)$([ "$is_rust" -eq 1 ] && echo " → Tier 2 (经典 Rust \`${RUST_FB_VER_VAL:-1.88.0}\`)" || true)$([ -n "$submod_info" ] && echo " → Tier 3 (单子模块回退 pinned \`${submod_info}\`)" || true)"
+                echo "- **已尝试自愈**: Tier 0 (单包 \`-j1 V=sc\`) → Tier 1 (无 ccache/增量缓存干净重编)$([ "$is_rust" -eq 1 ] && echo " → Tier 2 (经典 Rust \`${RUST_FB_VER_VAL:-1.88.0}\`)" || true)$([ -n "$submod_info" ] && echo " → Tier 3 (单子模块回退 pinned \`${submod_info}\`)" || true)"
                 echo "<details><summary>展开 ${pkg_target} 末段编译报错 (最后 40 行)</summary>"
                 echo ""
                 echo '```text'
@@ -3834,8 +3872,8 @@ jobs:
               fi
               [ "$CANCELLED" -eq 1 ] || [ "$MAKE_RC" -gt 128 ] && exit "$MAKE_RC"
 
-              # 提取本次失败的精确包路径（如 package/feeds/rtl9617c/rtl9617c-pon-control 或 tools/mkimage）
-              FAILED_PKG=$(grep -oE 'ERROR: (package|tools)/[^ ]+ failed to build' "$PASS_LOG" | awk '{print $2}' | tail -n 1 || true)
+              # 提取本次失败的精确包路径（覆盖 package/、tools/、toolchain/ 并剥离末尾标点）
+              FAILED_PKG=$(grep -oE 'ERROR: (package|tools|toolchain)/[^ ]+ failed to build' "$PASS_LOG" | awk '{print $2}' | sed 's/[.:]$//' | tail -n 1 || true)
 
               if [ -n "$FAILED_PKG" ] && [ -z "${HEALED_PKGS[$FAILED_PKG]:-}" ] && [ "$HEAL_ROUND" -lt "$MAX_HEAL_ROUNDS" ]; then
                 HEALED_PKGS["$FAILED_PKG"]=1
@@ -3862,6 +3900,7 @@ jobs:
               echo "::warning::[${OS_NAME}·${EDITION}] 降并发重试仍失败 (exit ${MAKE_RC})，提取 logs/ 诊断日志并执行 -j1 V=s 确认..."
               df -hT / || true
               dump_pkg_build_logs "target/linux"
+              harvest_failed_logs
               MAKE_RC=0
               run_logged_make "$WORLD_BUILD_LOG" make -j1 V=s || MAKE_RC=$?
               if [ "$MAKE_RC" -eq 0 ]; then
