@@ -1996,16 +1996,54 @@ jobs:
                   print(f"::error::拉取 Feed '{name}' 失败！", file=sys.stderr)
                   sys.exit(1)
 
-          # 若启用 remote 模式，将全部 10 个驱动子模块同步至各自上游最新 HEAD；异常时自动回退至 rtl9617c-packages 经典锁定提交
+          # 若启用 remote 模式，逐个子模块故障隔离式拉取最新上游提交（兼容非默认 branch=package 等浅克隆场景，单模块异常绝不连累其余子模块）
           if submod_mode == "remote" and os.path.isdir("feeds/rtl9617c"):
-              print("[FEED] RTL9617C_SUBMODULE_MODE=remote：拉取全部 10 个驱动子模块最新上游提交...", flush=True)
-              remote_ok = (
-                  run_cmd(["git", "-C", "feeds/rtl9617c"] + git_net + ["submodule", "update", "--init", "--recursive", "--remote", "--depth", "1"], 480)
-                  or run_cmd(["git", "-C", "feeds/rtl9617c"] + git_net + ["submodule", "update", "--init", "--recursive", "--remote"], 480)
-              )
-              if not remote_ok:
-                  print("::warning::驱动子模块 --remote 同步异常，自动回退至 rtl9617c-packages 经典锁定提交 (pinned)！", flush=True)
-                  run_cmd(["git", "-C", "feeds/rtl9617c"] + git_net + ["submodule", "update", "--init", "--recursive", "--depth", "1"], 360) or run_cmd(["git", "-C", "feeds/rtl9617c"] + git_net + ["submodule", "update", "--init", "--recursive"], 480)
+              print("[FEED] RTL9617C_SUBMODULE_MODE=remote：逐模块故障隔离拉取全部驱动子模块最新上游提交...", flush=True)
+              gm_path = os.path.join("feeds", "rtl9617c", ".gitmodules")
+              sub_entries = []
+              if os.path.isfile(gm_path):
+                  out_paths = subprocess.run(
+                      ["git", "-C", "feeds/rtl9617c", "config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"],
+                      capture_output=True, text=True, check=False
+                  )
+                  for line in out_paths.stdout.splitlines():
+                      parts = line.strip().split(None, 1)
+                      if len(parts) != 2:
+                          continue
+                      key_name = parts[0][len("submodule."):-len(".path")]
+                      sub_rel = parts[1].strip()
+                      br_res = subprocess.run(
+                          ["git", "-C", "feeds/rtl9617c", "config", "-f", ".gitmodules", "--get", f"submodule.{key_name}.branch"],
+                          capture_output=True, text=True, check=False
+                      )
+                      sub_br = br_res.stdout.strip() if br_res.returncode == 0 else ""
+                      sub_entries.append((key_name, sub_rel, sub_br))
+              ok_cnt, fb_subs = 0, []
+              for key_name, sub_rel, sub_br in sub_entries:
+                  sub_dir = os.path.join("feeds", "rtl9617c", sub_rel)
+                  if not os.path.isdir(sub_dir) or not os.path.exists(os.path.join(sub_dir, ".git")):
+                      run_cmd(["git", "-C", "feeds/rtl9617c"] + git_net + ["submodule", "update", "--init", "--depth", "1", "--", sub_rel], 180)
+                  if not os.path.isdir(sub_dir):
+                      fb_subs.append(sub_rel)
+                      continue
+                  synced = False
+                  if sub_br:
+                      refspec = f"refs/heads/{sub_br}:refs/remotes/origin/{sub_br}"
+                      if run_cmd(["git", "-C", sub_dir] + git_net + ["fetch", "--depth", "1", "origin", refspec], 120):
+                          if run_cmd(["git", "-C", sub_dir, "checkout", "--force", "--detach", f"refs/remotes/origin/{sub_br}"], 60):
+                              synced = True
+                  if not synced:
+                      if run_cmd(["git", "-C", sub_dir] + git_net + ["fetch", "--depth", "1", "origin", "HEAD"], 120):
+                          if run_cmd(["git", "-C", sub_dir, "checkout", "--force", "--detach", "FETCH_HEAD"], 60):
+                              synced = True
+                  if synced:
+                      ok_cnt += 1
+                      new_head = subprocess.run(["git", "-C", sub_dir, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
+                      print(f"[FEED][remote] {sub_rel} (branch={sub_br or 'HEAD'}) -> {new_head}", flush=True)
+                  else:
+                      fb_subs.append(sub_rel)
+                      print(f"::warning::子模块 {sub_rel} --remote 拉取异常，仅该模块保留 pinned 提交！", flush=True)
+              print(f"[FEED] 驱动子模块 --remote 同步汇总: {ok_cnt}/{len(sub_entries)} 个已更新至上游最新提交" + (f"（保留 pinned: {', '.join(fb_subs)}）" if fb_subs else ""), flush=True)
 
           # 二次核验 rtl9617c-packages 锁定提交与关键子模块非空
           if len(pkgs_commit) == 40:
@@ -2882,6 +2920,36 @@ jobs:
           echo "  Disk Free : ${AVAIL_GB} GiB | CPU: $(nproc) cores"
           rustup target list --installed | grep -qx 'aarch64-unknown-linux-musl' \
             || { echo "::error::缺少 Rust 目标 aarch64-unknown-linux-musl！"; exit 1; }
+
+          # 根治 OpenWrt tools/rust (staging_dir/host/bin/rustc 缺失 aarch64-unknown-linux-musl core 库) 劫持 pon-control 编译：
+          # 仅外科手术式修补 rtl9617c-pon-control/Makefile 优先使用已校验含 musl target 的宿主机 rustup 工具链，不触碰 OpenWrt 全局 tools/rust
+          patch_pon_control_rust_toolchain() {
+            local mk="feeds/rtl9617c/rtl9617c-pon-control/Makefile"
+            [ -f "$mk" ] || return 0
+            [ -x "$HOME/.cargo/bin/cargo" ] && [ -x "$HOME/.cargo/bin/rustc" ] || return 0
+            python3 - "$mk" "$HOME/.cargo/bin/cargo" "$HOME/.cargo/bin/rustc" << 'PYPATCH'
+          import sys, re
+          mk_path, host_cargo, host_rustc = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(mk_path, "r", encoding="utf-8") as f:
+              orig = f.read()
+          patched = orig
+          # 1. 将 Makefile 中直接指向 $(STAGING_DIR_HOST)/bin/cargo|rustc 或 $(STAGING_DIR)/host/bin/cargo|rustc 的路径改由宿主机 rustup 优先
+          patched = re.sub(r'\$\(STAGING_DIR_HOST\)/bin/cargo\b', host_cargo, patched)
+          patched = re.sub(r'\$\(STAGING_DIR_HOST\)/bin/rustc\b', host_rustc, patched)
+          patched = re.sub(r'\$\(STAGING_DIR\)/host/bin/cargo\b', host_cargo, patched)
+          patched = re.sub(r'\$\(STAGING_DIR\)/host/bin/rustc\b', host_rustc, patched)
+          # 2. 若 Makefile 使用 which/command -v cargo|rustc，则同样锁定到宿主机 rustup 路径（避免被 OpenWrt PATH 中 staging_dir/host/bin 劫持）
+          patched = re.sub(r'\$\(shell\s+(?:which|command -v)\s+cargo\b[^)]*\)', host_cargo, patched)
+          patched = re.sub(r'\$\(shell\s+(?:which|command -v)\s+rustc\b[^)]*\)', host_rustc, patched)
+          if patched != orig:
+              with open(mk_path, "w", encoding="utf-8") as f:
+                  f.write(patched)
+              print(f"[OK][Rust 隔离修补] 已将 {mk_path} 锁定至宿主机 rustup ({host_cargo} / {host_rustc})，彻底规避 OpenWrt tools/rust 缺失 aarch64-unknown-linux-musl core 库冲突！", flush=True)
+          else:
+              print(f"[INFO][Rust 隔离修补] {mk_path} 未引用 staging_dir/host/bin/{{cargo,rustc}}，保持原样", flush=True)
+          PYPATCH
+          }
+          patch_pon_control_rust_toolchain
           [ "${AVAIL_GB:-0}" -ge 16 ] || echo "::warning::根分区可用空间仅 ${AVAIL_GB} GiB（低于 16 GiB），多机型构建可能空间紧张！"
           {
             echo "#### 🛠️ 构建环境快照 (\`${OS_NAME}\` · \`${TS_PAIR}\`)"
@@ -3760,6 +3828,7 @@ jobs:
                 new_sha=$(git -C "$submod_dir" rev-parse HEAD 2>/dev/null || true)
                 if [ "$new_sha" = "$pinned_sha" ]; then
                   SUBMOD_ROLLBACK_INFO="${submod_name}|${cur_sha:0:8}->${new_sha:0:8}"
+                  [ "$submod_name" = "rtl9617c-pon-control" ] && patch_pon_control_rust_toolchain
                   echo "[OK][Tier 3] 子模块 ${submod_name} 已精准回退并校验至 ${new_sha:0:8}（其余子模块仍保持最新 remote）"
                   return 0
                 fi
@@ -3795,15 +3864,25 @@ jobs:
               fi
               [ "$CANCELLED" -eq 1 ] && exit 130
 
-              # Tier 2: 若为 Rust 套件，自动切换至经典稳定版 Rust (RUST_FALLBACK_VER) 并显式透传给 make 重编
+              # Tier 1.5 & Tier 2: 若为 Rust 套件，先拦截 E0463 (staging_dir/host/bin/rustc 缺失 target core 库)，再按需回退经典 Rust
               local is_rust=0
               if is_rust_package "$pkg_target" "$diag_log"; then
                 is_rust=1
+                if [ -x "$HOME/.cargo/bin/cargo" ] && [ -x "$HOME/.cargo/bin/rustc" ] && \
+                   grep -qE '(error\[E0463\]: can'\''t find crate for|staging_dir/host/bin/(cargo|rustc))' "$diag_log" 2>/dev/null; then
+                  echo "::warning::[Tier 1.5] 检测到 Rust sysroot/target 劫持 (E0463)，强制指定宿主机 rustup ($HOME/.cargo/bin) 重新编译 ${pkg_target}..."
+                  if PATH="$HOME/.cargo/bin:$PATH" CARGO="$HOME/.cargo/bin/cargo" RUSTC="$HOME/.cargo/bin/rustc" CARGO_INCREMENTAL=0 make "${pkg_target}/clean" >/dev/null 2>&1 && \
+                     PATH="$HOME/.cargo/bin:$PATH" CARGO="$HOME/.cargo/bin/cargo" RUSTC="$HOME/.cargo/bin/rustc" CARGO_INCREMENTAL=0 run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
+                    record_auto_heal "Rust 套件 \`${pkg_target}\` 遭遇 OpenWrt host rustc sysroot 劫持 (E0463)，已自动切换宿主机 rustup 工具链并编译通过"
+                    return 0
+                  fi
+                  [ "$CANCELLED" -eq 1 ] && exit 130
+                fi
                 if switch_rust_fallback; then
                   local fb_ver="${RUST_FB_VER_VAL:-1.88.0}"
                   echo "::warning::[Tier 2] 使用经典 Rust ${fb_ver} 重新编译 ${pkg_target}..."
-                  if CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" make "${pkg_target}/clean" >/dev/null 2>&1 && \
-                     CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
+                  if PATH="$HOME/.cargo/bin:$PATH" CARGO="$HOME/.cargo/bin/cargo" RUSTC="$HOME/.cargo/bin/rustc" CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" make "${pkg_target}/clean" >/dev/null 2>&1 && \
+                     PATH="$HOME/.cargo/bin:$PATH" CARGO="$HOME/.cargo/bin/cargo" RUSTC="$HOME/.cargo/bin/rustc" CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
                     record_auto_heal "Rust 套件 \`${pkg_target}\` 在最新 stable 下编译失败，已自动回退经典工具链 \`Rust ${fb_ver}\` 并编译通过"
                     return 0
                   fi
@@ -3828,8 +3907,8 @@ jobs:
                 if [ "$is_rust" -eq 1 ] && switch_rust_fallback; then
                   local fb_ver="${RUST_FB_VER_VAL:-1.88.0}"
                   echo "::warning::[Tier 3+2] 组合回退：pinned 提交 + 经典 Rust ${fb_ver} 重新编译 ${pkg_target}..."
-                  if CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" make "${pkg_target}/clean" >/dev/null 2>&1 && \
-                     CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
+                  if PATH="$HOME/.cargo/bin:$PATH" CARGO="$HOME/.cargo/bin/cargo" RUSTC="$HOME/.cargo/bin/rustc" CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" make "${pkg_target}/clean" >/dev/null 2>&1 && \
+                     PATH="$HOME/.cargo/bin:$PATH" CARGO="$HOME/.cargo/bin/cargo" RUSTC="$HOME/.cargo/bin/rustc" CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$fb_ver" run_logged_make "$diag_log" make "${pkg_target}/compile" -j1 V=sc; then
                     record_auto_heal "Rust 子模块 \`${pkg_target}\` 经组合回退（单模块 pinned \`${submod_info}\` + \`Rust ${fb_ver}\`）编译通过"
                     return 0
                   fi
